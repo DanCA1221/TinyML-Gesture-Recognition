@@ -357,7 +357,7 @@ if __name__ == "__main__":
     fp32_tflite_kb = get_fp32_tflite_size_kb(model)
     tflite_file, int8_tflite_kb = quantize_model_to_tflite(model, X_tr, output_path=f"{SCRIPT_STEM}_quant_int8.tflite")
     int8_acc_pct, avg_latency_ms = evaluate_quantized_tflite(tflite_file, X_te, y_te)
-    hex_to_c_header(tflite_file, header_path="model_data.h")
+    hex_to_c_header(tflite_file)
 
     # 7. Log All Run Metrics to CSV (auto-named from script filename)
     total_params = model.count_params()
