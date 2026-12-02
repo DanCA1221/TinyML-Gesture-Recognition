@@ -6,8 +6,11 @@ os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 # 2. Filter out TensorFlow C++ info logs (0 = all, 1 = filter INFO, 2 = filter INFO+WARNING, 3 = filter all)
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 
+import csv
 import glob
+import re
 import time
+from datetime import datetime
 from PIL import Image
 import numpy as np
 import tensorflow as tf
@@ -15,11 +18,23 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import confusion_matrix
 import matplotlib.pyplot as plt
 
+
+#ORIGINAL MODEL
 TARGET_CLASSES = ["A", "B", "I", "O", "U", "V"]
 SAMPLES_PER_CLASS = 50
 IMG_SIZE = (48, 48)
 
-def load_and_split_asl_dataset(test_r = 0.25, batch_size=16):
+# Auto-matches CSV filename to the script name:
+#   quantized_tensor.py  -> results.csv
+#   quantized_tensor1.py -> result1.csv
+#   quantized_tensor2.py -> result2.csv
+SCRIPT_STEM = os.path.splitext(os.path.basename(__file__))[0]
+_num_match = re.search(r'(\d+)$', SCRIPT_STEM)
+RESULTS_CSV = f"result{_num_match.group(1)}.csv" if _num_match else "results.csv"
+RUN_NAME = SCRIPT_STEM
+
+
+def load_and_split_asl_dataset(test_r=0.25, batch_size=16):
     images, labels = [], []
     for class_idx, letter in enumerate(TARGET_CLASSES):
         folder = os.path.join("dataset_images", f"{letter}_samples")
@@ -34,41 +49,43 @@ def load_and_split_asl_dataset(test_r = 0.25, batch_size=16):
     # Convert to NumPy arrays; add channel dimension: (N, 48, 48, 1)
     X = np.expand_dims(np.array(images, dtype=np.float32), axis=-1)
     y = np.array(labels, dtype=np.int32)
-    
+
     # Test and Train split, stratified to ensure near equal inclusion of classes in training and testing
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_r, stratify=y)
-    
+
     train_dataset = tf.data.Dataset.from_tensor_slices((X_train, y_train)).shuffle(len(y_train)).batch(batch_size)
     test_dataset = tf.data.Dataset.from_tensor_slices((X_test, y_test)).batch(batch_size)
     return (X_train, y_train, train_dataset), (X_test, y_test, test_dataset)
+
 
 # CNN Architecture, works for 48x48 image, using 3x3 filters
 def build_tinyml_cnn(input_shape=(48, 48, 1), num_classes=6):
     model = tf.keras.Sequential([
         # Explicit input layer to clear Keras 3 warnings
         tf.keras.layers.Input(shape=input_shape),
-        
+
         # Layer 1: Stride-2 immediately reduces 48x48 to 24x24, cutting activation SRAM footprint
         tf.keras.layers.Conv2D(16, (3, 3), strides=2, padding='same'),
         tf.keras.layers.ReLU(max_value=6.0),  # ReLU6 prevents INT8 overflow
-        
+
         # Layer 2: Feature extraction
         tf.keras.layers.Conv2D(32, (3, 3), strides=1, padding='same'),
         tf.keras.layers.ReLU(max_value=6.0),
         tf.keras.layers.MaxPooling2D(pool_size=(2, 2)),  # Downsamples 24x24 -> 12x12
-        
+
         # Layer 3: Consolidates spatial representation
         tf.keras.layers.Conv2D(32, (3, 3), strides=1, padding='same'),
         tf.keras.layers.ReLU(max_value=6.0),
-        
+
         # Collapse spatial grid to a compact 2x2 quadrant layout without parameter explosion
         tf.keras.layers.AveragePooling2D(pool_size=(6, 6)),  # Downsamples 12x12 -> 2x2
         tf.keras.layers.Flatten(),                           # 2 * 2 * 32 = 128 inputs to dense layer
-        
+
         # Classification Head: 6 classes (A, B, I, O, U, V)
         tf.keras.layers.Dense(num_classes)
     ])
     return model
+
 
 # Diagnostic plotting helpers
 def plot_training_history(history):
@@ -97,20 +114,21 @@ def plot_training_history(history):
     ax2.legend()
 
     plt.tight_layout()
-    plt.savefig('training_history.png', dpi=200)
+    plt.savefig(f'{SCRIPT_STEM}_training_history.png', dpi=200)
     print("Saved training curves to 'training_history.png'.")
     plt.close()
 
-def plot_confusion_matrix(y_true, y_pred, filename='confusion_matrix.png', title='Test Split Confusion Matrix'):
+
+def plot_confusion_matrix(y_true, y_pred, filename, title='Test Split Confusion Matrix'):
     cm = confusion_matrix(y_true, y_pred)
-    
+
     fig, ax = plt.subplots(figsize=(7, 6))
     im = ax.imshow(cm, interpolation='nearest', cmap=plt.cm.Blues)
     ax.figure.colorbar(im, ax=ax)
-    
+
     ax.set(xticks=np.arange(cm.shape[1]),
            yticks=np.arange(cm.shape[0]),
-           xticklabels=TARGET_CLASSES, 
+           xticklabels=TARGET_CLASSES,
            yticklabels=TARGET_CLASSES,
            title=title,
            ylabel='True Gesture',
@@ -128,6 +146,29 @@ def plot_confusion_matrix(y_true, y_pred, filename='confusion_matrix.png', title
     plt.savefig(filename, dpi=200)
     print(f"Saved confusion matrix to '{filename}'.")
     plt.close()
+
+
+# Measure unquantized FP32 TFLite FlatBuffer size for apples-to-apples comparison with INT8
+def get_fp32_tflite_size_kb(model):
+    converter = tf.lite.TFLiteConverter.from_keras_model(model)
+    fp32_tflite = converter.convert()
+    return len(fp32_tflite) / 1024.0
+
+
+# Estimate peak INT8 activation SRAM (largest input + output tensor pair across all layers)
+def estimate_peak_int8_activation_kb(model):
+    peak_bytes = 0
+    prev_elements = int(np.prod(model.input_shape[1:]))
+    for layer in model.layers:
+        out_shape = layer.output.shape
+        out_elements = int(np.prod([d for d in out_shape[1:] if d is not None]))
+        # 1 byte per activation in INT8; both input and output buffers coexist during a layer op
+        pair_bytes = prev_elements + out_elements
+        if pair_bytes > peak_bytes:
+            peak_bytes = pair_bytes
+        prev_elements = out_elements
+    return peak_bytes / 1024.0
+
 
 # INT8 post-training quantization conversion helper
 def quantize_model_to_tflite(model, X_train, output_path="asl_tinyml_model_quant_int8.tflite"):
@@ -149,9 +190,11 @@ def quantize_model_to_tflite(model, X_train, output_path="asl_tinyml_model_quant
     with open(output_path, "wb") as f:
         f.write(tflite_quant_model)
 
+    int8_size_kb = len(tflite_quant_model) / 1024.0
     print(f"Saved INT8 quantized FlatBuffer to '{output_path}'.")
-    print(f"Quantized Model Size: {len(tflite_quant_model) / 1024:.2f} KB")
-    return output_path
+    print(f"Quantized Model Size: {int8_size_kb:.2f} KB")
+    return output_path, int8_size_kb
+
 
 # Verify INT8 TFLite FlatBuffer accuracy, latency, and extract Arduino quantization parameters
 def evaluate_quantized_tflite(tflite_path, X_test, y_test):
@@ -196,7 +239,7 @@ def evaluate_quantized_tflite(tflite_path, X_test, y_test):
             correct += 1
 
     quant_acc = (correct / len(y_test)) * 100.0
-    avg_latency = np.mean(latencies_ms)
+    avg_latency = float(np.mean(latencies_ms))
 
     print("-" * 60)
     print(f"  INT8 Test Accuracy: {quant_acc:.2f}% ({correct}/{len(y_test)} correct)")
@@ -205,14 +248,31 @@ def evaluate_quantized_tflite(tflite_path, X_test, y_test):
 
     # Save a separate confusion matrix specifically for the quantized INT8 model
     plot_confusion_matrix(
-        y_test, 
-        np.array(quant_preds), 
-        filename='confusion_matrix_int8.png', 
+        y_test,
+        np.array(quant_preds),
+        filename=f'{SCRIPT_STEM}_confusion_matrix_int8.png',
         title='INT8 Quantized Test Confusion Matrix'
     )
 
+    return quant_acc, avg_latency
+
+
+# Append run metrics to CSV for side-by-side comparison across experiments
+def log_run_to_csv(metrics, csv_path=RESULTS_CSV):
+    file_exists = os.path.isfile(csv_path)
+    fieldnames = list(metrics.keys())
+
+    with open(csv_path, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(metrics)
+
+    print(f"\nLogged run '{metrics['run_name']}' to '{csv_path}'.")
+
+
 # C-Header byte dumper compatible with Arduino Nano 33 BLE (TensorFlow Lite for Microcontrollers)
-def hex_to_c_header(tflite_path, header_path="model_data.h", array_name="model_data"):
+def hex_to_c_header(tflite_path, header_path=f"{SCRIPT_STEM}_model_data.h", array_name="model_data"):
     with open(tflite_path, "rb") as f:
         bytes_data = f.read()
 
@@ -241,7 +301,8 @@ def hex_to_c_header(tflite_path, header_path="model_data.h", array_name="model_d
 
     print(f"Saved C array header to '{header_path}'. Length: {len(bytes_data)} bytes.")
 
-# Main training, evaluation, and C export execution
+
+# Main training, evaluation, logging, and C export execution
 if __name__ == "__main__":
     (X_tr, y_tr, train_ds), (X_te, y_te, test_ds) = load_and_split_asl_dataset()
     print("=" * 60)
@@ -249,50 +310,75 @@ if __name__ == "__main__":
     print(f"  Training Set: {X_tr.shape[0]} images | Tensor Shape: {X_tr.shape}")
     print(f"  Testing Set:   {X_te.shape[0]} images | Tensor Shape: {X_te.shape}")
     print("=" * 60)
-    
+
     # 1. Build and Compile Model
-    model = build_tinyml_cnn()
+    model = build_tinyml_cnn(input_shape=(IMG_SIZE[0], IMG_SIZE[1], 1), num_classes=len(TARGET_CLASSES))
     model.compile(
         optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
         loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True),
         metrics=['accuracy']
     )
-    
+
     # 2. Train Model
-    print("\nStarting Training (40 Epochs, Batch Size 16)...")
+    epochs = 40
+    batch_size = 16
+    print(f"\nStarting Training ({epochs} Epochs, Batch Size {batch_size})...")
     history = model.fit(
         X_tr, y_tr,
-        epochs=40,
-        batch_size=16,
+        epochs=epochs,
+        batch_size=batch_size,
         validation_data=(X_te, y_te),
         verbose=1
     )
-    
-    # 3. Evaluate Final Test Performance
+
+    # 3. Evaluate Final Test Performance (FP32)
     test_loss, test_acc = model.evaluate(X_te, y_te, verbose=0)
+    fp32_acc_pct = test_acc * 100.0
     print("\n" + "=" * 60)
     print(f"FINAL HELD-OUT TEST RESULTS:")
     print(f"  Test Loss:     {test_loss:.4f}")
-    print(f"  Test Accuracy: {test_acc * 100:.2f}%")
+    print(f"  Test Accuracy: {fp32_acc_pct:.2f}%")
     print("=" * 60)
 
     # 4. Save Model Weights (Keras Checkpoint)
-    model.save("asl_tinyml_model.keras")
+    model.save(f"{SCRIPT_STEM}_model.keras")
     print("Saved trained weights to 'asl_tinyml_model.keras'.")
 
     # 5. Generate Diagnostic Plots
     plot_training_history(history)
-    
+
     y_pred_logits = model.predict(X_te)
     y_pred = np.argmax(y_pred_logits, axis=1)
-    plot_confusion_matrix(y_te, y_pred)
+    plot_confusion_matrix(y_te, y_pred, filename=f"{SCRIPT_STEM}_confusion_matrix.png")
 
     # 6. Quantize to INT8 FlatBuffer and Export Arduino C Header
     print("\nStarting INT8 Post-Training Quantization...")
-    tflite_file = quantize_model_to_tflite(model, X_tr)
-    evaluate_quantized_tflite(tflite_file, X_te, y_te)
+    fp32_tflite_kb = get_fp32_tflite_size_kb(model)
+    tflite_file, int8_tflite_kb = quantize_model_to_tflite(model, X_tr, output_path=f"{SCRIPT_STEM}_quant_int8.tflite")
+    int8_acc_pct, avg_latency_ms = evaluate_quantized_tflite(tflite_file, X_te, y_te)
     hex_to_c_header(tflite_file, header_path="model_data.h")
 
+    # 7. Log All Run Metrics to CSV (auto-named from script filename)
+    total_params = model.count_params()
+    peak_sram_kb = estimate_peak_int8_activation_kb(model)
+    run_metrics = {
+        "run_name": RUN_NAME,
+        "img_size": f"{IMG_SIZE[0]}x{IMG_SIZE[1]}",
+        "channels": 1,
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "total_params": total_params,
+        "fp32_test_loss": round(float(test_loss), 4),
+        "fp32_test_acc_pct": round(fp32_acc_pct, 2),
+        "int8_test_acc_pct": round(int8_acc_pct, 2),
+        "acc_drop_pct": round(fp32_acc_pct - int8_acc_pct, 2),
+        "fp32_tflite_kb": round(fp32_tflite_kb, 2),
+        "int8_tflite_kb": round(int8_tflite_kb, 2),
+        "size_reduction_x": round(fp32_tflite_kb / int8_tflite_kb, 2) if int8_tflite_kb > 0 else 0.0,
+        "est_peak_sram_kb": round(peak_sram_kb, 2),
+        "pc_int8_latency_ms": round(avg_latency_ms, 3),
+    }
+    log_run_to_csv(run_metrics)
 # Main training and evaluation execution
 #if __name__ == "__main__":
 #    (X_tr, y_tr, train_ds), (X_te, y_te, test_ds) = load_and_split_asl_dataset()

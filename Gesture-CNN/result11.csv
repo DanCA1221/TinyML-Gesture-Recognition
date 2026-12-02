@@ -1,0 +1,6 @@
+run_name,img_size,channels,epochs,batch_size,total_params,fp32_test_loss,fp32_test_acc_pct,int8_test_acc_pct,acc_drop_pct,fp32_tflite_kb,int8_tflite_kb,size_reduction_x,est_peak_sram_kb,pc_int8_latency_ms
+quantized_tensor11,48x48,1,40,16,14822,0.2559,98.67,96.0,2.67,62.34,21.67,2.88,72.0,0.056
+quantized_tensor11,48x48,1,40,16,14822,0.208,100.0,100.0,0.0,62.34,21.67,2.88,72.0,0.074
+quantized_tensor11,48x48,1,40,16,14822,0.5928,86.67,88.0,-1.33,62.34,21.67,2.88,72.0,0.056
+quantized_tensor11,48x48,1,40,16,14822,0.577,76.0,76.0,-0.0,62.34,21.67,2.88,72.0,0.065
+quantized_tensor11,48x48,1,40,16,14822,0.214,98.67,98.67,0.0,62.34,21.67,2.88,72.0,0.096
