@@ -1,0 +1,15 @@
+File,Model Variant,N,Mean,Std,Median,Min,Max,Delta vs Base
+results.csv,"Base (48x48, 3L, Gray, 16-32-32)",11,21.45,0.00,21.45,21.45,21.45,0.00
+result1.csv,1: 32x32 Resolution,11,21.45,0.00,21.45,21.45,21.45,0.00
+result2.csv,2: 64x64 Resolution,11,21.45,0.00,21.45,21.45,21.45,0.00
+result3.csv,3: 2 Conv Layers,11,10.92,0.00,10.92,10.92,10.92,-10.53
+result4.csv,4: 4 Conv Layers,11,31.96,0.00,31.96,31.96,31.96,10.51
+result5.csv,5: RGB (3-Channel),11,21.73,0.00,21.73,21.73,21.73,0.28
+result6.csv,6: Slim Filters (8-16-16),11,9.78,0.00,9.78,9.78,9.78,-11.67
+result7.csv,7: Wide Filters (32-64-64),11,65.02,0.00,65.02,65.02,65.02,43.57
+result8.csv,8: 5x5 Kernel (L1 Only),11,21.70,0.00,21.70,21.70,21.70,0.25
+result9.csv,9: 5x5 Kernel (All Layers),11,45.70,0.00,45.70,45.70,45.70,24.25
+result10.csv,10: L2 Stride-2 (No MaxPool),11,21.20,0.00,21.20,21.20,21.20,-0.25
+result11.csv,11: L1 Stride-1 + MaxPool,11,21.67,0.00,21.67,21.67,21.67,0.22
+result12.csv,12: Final Model Test 1,11,21.07,0.00,21.07,21.07,21.07,-0.38
+result13.csv,13: Final Model Test 2,11,21.32,0.00,21.32,21.32,21.32,-0.13
