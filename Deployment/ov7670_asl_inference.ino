@@ -6,24 +6,18 @@
 
 #include <Arduino_OV767X.h>
 #include <math.h>
-#include <TensorFlowLite.h>
+#include <Chirale_TensorFlowLite.h>
 #include "tensorflow/lite/micro/all_ops_resolver.h"
-#include "tensorflow/lite/micro/micro_error_reporter.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
-#include "tensorflow/lite/version.h"
 
-// Update this filename to match your exported C header
-#include "asl_tinyml_train_model_data.h"
-
-// Replace these with the exact values printed by evaluate_quantized_tflite()
-constexpr float INPUT_SCALE = 0.00392157f;
-constexpr int INPUT_ZERO_POINT = -128;
+// Copy quantized_tensor12_model_data.h into the same folder as this .ino
+#include "FinalModel.h"
 
 constexpr int CAM_WIDTH = 160;
 constexpr int CAM_HEIGHT = 120;
-constexpr int MODEL_WIDTH = 48;
-constexpr int MODEL_HEIGHT = 48;
+constexpr int MODEL_WIDTH = 32;
+constexpr int MODEL_HEIGHT = 32;
 constexpr int NUM_CLASSES = 6;
 
 const char* TARGET_CLASSES[NUM_CLASSES] = {"A", "B", "I", "O", "U", "V"};
@@ -31,18 +25,17 @@ const char* TARGET_CLASSES[NUM_CLASSES] = {"A", "B", "I", "O", "U", "V"};
 // QQVGA (160x120) GRAYSCALE = 1 byte per pixel = 19,200 bytes
 byte data[CAM_WIDTH * CAM_HEIGHT];
 
-// TFLite Micro arena and globals
-constexpr int kTensorArenaSize = 49152; // 48 KB
+// 24 KB is plenty for Model 12 (6 KB peak activation SRAM)
+constexpr int kTensorArenaSize = 24 * 1024;
 alignas(16) uint8_t tensor_arena[kTensorArenaSize];
 
-tflite::MicroErrorReporter micro_error_reporter;
 tflite::AllOpsResolver resolver;
 const tflite::Model* tfl_model = nullptr;
 tflite::MicroInterpreter* interpreter = nullptr;
 TfLiteTensor* model_input = nullptr;
 TfLiteTensor* model_output = nullptr;
 
-void downsample_and_quantize_48x48(const byte* src, int8_t* dst) {
+void downsample_and_quantize(const byte* src, int8_t* dst, float scale, int zero_point) {
   for (int y = 0; y < MODEL_HEIGHT; y++) {
     int src_y = (y * CAM_HEIGHT) / MODEL_HEIGHT;
     if (src_y >= CAM_HEIGHT) src_y = CAM_HEIGHT - 1;
@@ -53,7 +46,7 @@ void downsample_and_quantize_48x48(const byte* src, int8_t* dst) {
 
       uint8_t gray_u8 = src[src_y * CAM_WIDTH + src_x];
       float norm_val = static_cast<float>(gray_u8) / 255.0f;
-      int q_val = static_cast<int>(roundf(norm_val / INPUT_SCALE + static_cast<float>(INPUT_ZERO_POINT)));
+      int q_val = static_cast<int>(roundf(norm_val / scale + static_cast<float>(zero_point)));
 
       if (q_val < -128) q_val = -128;
       if (q_val > 127) q_val = 127;
@@ -79,7 +72,7 @@ void setup() {
   }
 
   static tflite::MicroInterpreter static_interpreter(
-      tfl_model, resolver, tensor_arena, kTensorArenaSize, &micro_error_reporter);
+      tfl_model, resolver, tensor_arena, kTensorArenaSize);
   interpreter = &static_interpreter;
 
   if (interpreter->AllocateTensors() != kTfLiteOk) {
@@ -96,12 +89,16 @@ void setup() {
 void loop() {
   Camera.readFrame(data);
 
-  downsample_and_quantize_48x48(data, model_input->data.int8);
+  downsample_and_quantize(
+      data, model_input->data.int8,
+      model_input->params.scale, model_input->params.zero_point);
 
+  unsigned long t_start = millis();
   if (interpreter->Invoke() != kTfLiteOk) {
     Serial.println("Inference failed!");
     return;
   }
+  unsigned long latency_ms = millis() - t_start;
 
   int best_idx = 0;
   int8_t best_score = model_output->data.int8[0];
@@ -115,9 +112,11 @@ void loop() {
 
   Serial.print("Detected Sign: ");
   Serial.print(TARGET_CLASSES[best_idx]);
-  Serial.print(" (raw score: ");
+  Serial.print(" | raw score: ");
   Serial.print(static_cast<int>(best_score));
-  Serial.println(")");
+  Serial.print(" | latency: ");
+  Serial.print(latency_ms);
+  Serial.println(" ms");
 
   delay(200);
 }
